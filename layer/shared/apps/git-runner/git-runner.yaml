@@ -90,6 +90,11 @@ mmdebstrap:
       if ! chroot $1 id -u "$IGconf_runner_user" >/dev/null 2>&1; then
         chroot $1 adduser --disabled-password --gecos "" "$IGconf_runner_user"
       fi
+      # Linger: keep the user's /run/user/<uid> from boot, not only while someone is
+      # logged in as them. Jobs that use rootless podman (rpi-image-gen does) keep its
+      # state there, and an SSH login and logout as this user would remove it mid-job.
+      install -d -m 0755 "$1/var/lib/systemd/linger"
+      touch "$1/var/lib/systemd/linger/$IGconf_runner_user"
     - |
       set -eu
       export RUNNER_USER="$IGconf_runner_user"
