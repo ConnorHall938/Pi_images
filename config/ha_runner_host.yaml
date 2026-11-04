@@ -1,0 +1,45 @@
+include:
+  file: trixie-minbase.yaml
+
+# build_host and home_assistant_host on one device, without the kiosk
+device:
+  layer: rpi5
+  hostname: ha-runner             # also the runner's name on GitHub, so it doesn't replace build_host's "runner"
+  user1: github-runner
+  user1sudo: nopasswd             # the runner runs as user1, so jobs get passwordless sudo
+
+image:
+  name: ha_runner_host
+  root_part_size: 150%   # was 300% (inherited). Small on purpose: growfs fills the card on first boot
+
+
+layer:
+  growfs: growfs
+  runner: git-runner
+  builder: rpi_builder
+  containers: docker
+
+runner:
+  repo: https://github.com/ConnorHall938/Pi_images
+  user: github-runner              # user1, for its passwordless sudo
+
+docker:
+  user: ha
+  compose: ${@SRCROOT}/resources/ha_config/compose.yaml
+  files: ${@SRCROOT}/resources/ha_config/files   # copied into ~/app/, so ./config:/config in the compose file finds files/config/
+  envfile: ha.env        # from the boot partition (see bootenv), installed as ~/app/.env: camera passwords etc
+
+# Secrets are not built in. ./build.py flash copies these from environment/ onto the
+# card's boot partition, and the bootenv layer moves them into place on first boot:
+# the Wi-Fi profile, the runner's token, and ha.env.
+bootenv:
+  files: VM8428755.psk git-runner.token ha.env
+
+# Wifi (the profile comes from the boot partition, above)
+ieee80211:
+  regdom: GB
+
+#SSH
+ssh:
+  pubkey_user1: ${@SRCROOT}/environment/ssh.pub
+  pubkey_only: y

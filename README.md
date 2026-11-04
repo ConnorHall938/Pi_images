@@ -26,5 +26,6 @@ Secrets are not built into the images. Each config lists the `environment/` file
 |-----------------------|-------|
 | `build_host`          | `VM8428755.psk`, `git-runner.token`, `kiosk.env` |
 | `home_assistant_host` | `VM8428755.psk`, `ha.env` |
+| `ha_runner_host`      | `VM8428755.psk`, `git-runner.token`, `ha.env` |
 
 CI: `.github/workflows/build-images.yml` builds on the self-hosted runner (the `build_host` image). It runs by hand only: Actions → Build images → Run workflow, then pick the image and, optionally, a release tag. The compressed `<config>.img.xz` is attached to the run as an artifact, and to a release if you gave a tag. It needs no secrets: the images hold none, so put the files on the card after writing a downloaded image.

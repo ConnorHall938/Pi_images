@@ -18,7 +18,7 @@ on:
       config:
         description: Which image to build
         type: choice
-        options: [home_assistant_host, build_host, all]
+        options: [home_assistant_host, build_host, ha_runner_host, all]
         default: home_assistant_host
       release:
         description: Release tag to publish the images under (eg v1.0); empty for artifacts only
@@ -37,7 +37,7 @@ jobs:
       fail-fast: false
       max-parallel: 1  # one runner, and each build wants the whole disk and CPU
       matrix:
-        config: ${{ fromJSON(inputs.config == 'all' && '["build_host","home_assistant_host"]' || format('["{0}"]', inputs.config)) }}
+        config: ${{ fromJSON(inputs.config == 'all' && '["build_host","home_assistant_host","ha_runner_host"]' || format('["{0}"]', inputs.config)) }}
     steps:
       - uses: actions/checkout@v4
         with:
