@@ -36,7 +36,7 @@ See `config/build_host.yaml` for a working example.
 
 ## What it installs
 
-- Packages: `curl`, `ca-certificates` and `git`, plus the runtime libraries the runner needs (`libicu76`, `libkrb5-3`, `liblttng-ust1t64`, `libssl3t64`, `zlib1g`). This means `bin/installdependencies.sh` never has to run on the device.
+- Packages: `curl`, `ca-certificates`, `git` and `libpam-systemd` (for the lingering user manager below), plus the runtime libraries the runner needs (`libicu76`, `libkrb5-3`, `liblttng-ust1t64`, `libssl3t64`, `zlib1g`). This means `bin/installdependencies.sh` never has to run on the device.
 - `/var/lib/systemd/linger/<user>`: lingering for the runner user, so its `/run/user/<uid>` exists from boot until shutdown. Without it, the directory exists only while someone is logged in as that user, and is removed when they log out. Rootless podman, which rpi-image-gen uses, keeps its state there, so an SSH login and logout as the runner user during a build would break the build.
 - `/etc/bootenv.d/git-runner.conf`: the rule that sends `token_file` from the boot partition to `~/runner.token` (mode 0600). Setup deletes that once the runner is registered.
 - `/usr/local/bin/git-runner-setup`: does what GitHub's "New self-hosted runner" page describes: create `~/actions-runner`, download the tarball, check its hash, extract it, and run `config.sh --unattended --replace --url ... --token ...`. Then it deletes `~/runner.token`, since workflow jobs run as the same user and could otherwise read it. If the runner is already registered (`~/actions-runner/.runner` exists), it only makes sure the token is gone.

@@ -77,6 +77,9 @@ mmdebstrap:
     - ca-certificates
     - curl
     - git
+    # For the runner user's lingering user manager (user@<uid>.service), which fails
+    # without it. minbase leaves it out
+    - libpam-systemd
     # Runtime libraries the runner (.NET) needs, so it does not have to run
     # bin/installdependencies.sh on the device
     - libicu76
