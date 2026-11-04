@@ -1,0 +1,12 @@
+# METABEGIN
+# X-Env-Layer-Name: mdns
+# X-Env-Layer-Version: 1.0.0
+# X-Env-Layer-Category: system
+# X-Env-Layer-Desc: Makes the device answer to <hostname>.local on the LAN, for
+#  routers whose DNS does not know their DHCP clients' names (the Virgin Media
+#  Hub's does not). Turns on systemd-resolved's mDNS responder, and enables it on
+#  eth0 and wlan0, where systemd-networkd otherwise leaves it off.
+# X-Env-Layer-Requires: systemd-resolved,systemd-net-min
+# METAEND
+---
+# Everything is in mdns.d/customize.overlay/

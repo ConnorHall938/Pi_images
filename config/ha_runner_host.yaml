@@ -18,6 +18,7 @@ layer:
   runner: git-runner
   builder: rpi_builder
   containers: docker
+  mdns: mdns                       # reachable as ha-runner.local
 
 runner:
   repo: https://github.com/ConnorHall938/Pi_images
