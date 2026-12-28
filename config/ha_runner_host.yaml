@@ -18,6 +18,7 @@ image:
 layer:
   growfs: growfs
   datapart: datapart               # /data: survives reflashing
+  nvme: pcie                       # the 52Pi P33 NVMe board isn't HAT+, so PCIe is switched on here
   runner: git-runner
   builder: rpi_builder
   containers: docker

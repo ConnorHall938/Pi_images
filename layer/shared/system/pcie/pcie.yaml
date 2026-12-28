@@ -1,0 +1,19 @@
+# METABEGIN
+# X-Env-Layer-Name: pcie
+# X-Env-Layer-Version: 1.0.0
+# X-Env-Layer-Category: system
+# X-Env-Layer-Desc: Turns on the Raspberry Pi 5's PCIe connector (dtparam=pciex1 in
+#  config.txt) for boards the Pi doesn't detect by itself because they aren't HAT+,
+#  such as the 52Pi P33 NVMe and PoE+ HAT. Needed to use, or boot from, an NVMe
+#  drive on one. Booting from it also needs PCIE_PROBE=1 in the bootloader's own
+#  settings, which an image can't set: see the README.
+# X-Env-Layer-Requires: rpi-boot-firmware
+# METAEND
+---
+mmdebstrap:
+  customize-hooks:
+    - |
+      set -eu
+      printf '%s\n' "" "[all]" \
+        "# From the pcie layer: the PCIe connector, for a board that isn't HAT+" \
+        "dtparam=pciex1" >> "$1/boot/firmware/config.txt"
