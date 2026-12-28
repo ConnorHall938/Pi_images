@@ -1,0 +1,64 @@
+# METABEGIN
+# X-Env-Layer-Name: frigate
+# X-Env-Layer-Version: 1.0.0
+# X-Env-Layer-Category: app
+# X-Env-Layer-Desc: Frigate NVR for Reolink cameras, as a service in the docker
+#  layer's stack. Writes a starting config.yml with each camera's streams relayed
+#  through go2rtc (main stream recorded, sub stream used for detection, on the
+#  CPU), keeps recordings in the app directory, and takes the camera login from
+#  an env file on the boot partition. Adds Frigate to the homepage.
+# X-Env-Layer-Requires: docker,bootenv
+#
+# X-Env-VarPrefix: frigate
+#
+# X-Env-Var-assetdir: ${DOTD}
+# X-Env-Var-assetdir-Required: n
+# X-Env-Var-assetdir-Valid: dir
+# X-Env-Var-assetdir-Set: y
+#
+# X-Env-Var-cameras:
+# X-Env-Var-cameras-Desc: The Reolink cameras, space separated, each NAME=ADDRESS
+#  or NAME=ADDRESS:rtsp. NAME is Frigate's name for it (lower case, digits, _);
+#  ADDRESS is its IP or host name. The stream is http-flv, which Frigate
+#  recommends for 5MP and lower and the latest higher resolution models; add
+#  :rtsp for older 6MP+ models (eg RLC-8xx). Empty gives a disabled placeholder,
+#  since Frigate needs one camera to start. Only the starting config: once Frigate
+#  has run, edit cameras in its UI.
+# X-Env-Var-cameras-Required: n
+# X-Env-Var-cameras-Valid: regex:^([a-z0-9_]+=[A-Za-z0-9.-]+(:rtsp)?( |$))*$
+# X-Env-Var-cameras-Set: y
+#
+# X-Env-Var-envfile: frigate.env
+# X-Env-Var-envfile-Desc: Name of an env file on the boot partition with the
+#  cameras' login, FRIGATE_REOLINK_USER and FRIGATE_REOLINK_PASSWORD, and any
+#  other FRIGATE_ variables the config uses. Installed by the bootenv layer in the
+#  app directory and given to the Frigate container. Frigate will not start if the
+#  config names a FRIGATE_ variable that is not set.
+# X-Env-Var-envfile-Required: n
+# X-Env-Var-envfile-Valid: regex:^[A-Za-z0-9._-]+$
+# X-Env-Var-envfile-Set: y
+#
+# X-Env-Var-image: ghcr.io/blakeblackshear/frigate:stable
+# X-Env-Var-image-Desc: The Frigate container image. Pin a version (eg :0.16.2)
+#  once things work.
+# X-Env-Var-image-Required: n
+# X-Env-Var-image-Valid: regex:^[^ ]+$
+# X-Env-Var-image-Set: y
+# METAEND
+---
+mmdebstrap:
+  customize-hooks:
+    - |
+      set -eu
+      export DOCKER_APPDIR="${IGconf_docker_appdir:-/home/$IGconf_docker_user/app}"
+      export FRIGATE_IMAGE="$IGconf_frigate_image"
+      export FRIGATE_ENVFILE="$IGconf_frigate_envfile"
+      seed="$1/usr/local/share/docker-app"
+      install -d -m 0755 "$seed/compose.d" "$seed/frigate" "$seed/frigate_media"
+      python3 ${IGconf_frigate_assetdir}/frigate-config ${IGconf_frigate_cameras:-} > "$seed/frigate/config.yml"
+      envsubst '$FRIGATE_IMAGE $FRIGATE_ENVFILE' < ${IGconf_frigate_assetdir}/compose.yaml.tpl > "$seed/compose.d/frigate.yaml"
+      install -d -m 0755 "$1/etc/bootenv.d" "$1/etc/homepage.d"
+      printf '%s  %s/%s  %s:%s  0600\n' "$FRIGATE_ENVFILE" "$DOCKER_APPDIR" "$FRIGATE_ENVFILE" \
+        "$IGconf_docker_user" "$IGconf_docker_user" > "$1/etc/bootenv.d/frigate.conf"
+      printf '%s\n' "name=Frigate" "description=Cameras: live view, recordings and detections" \
+        "scheme=https" "port=8971" "order=20" > "$1/etc/homepage.d/frigate.conf"

@@ -1,0 +1,18 @@
+[Unit]
+Description=Data partition that survives reflashing
+Documentation=file:/etc/default/datapart
+# Before local-fs.target, so before bootenv (which may install secrets onto it), growfs
+# (which must grow root only up to it) and every service that keeps data there.
+DefaultDependencies=no
+After=systemd-remount-fs.service systemd-udevd.service
+Wants=systemd-udevd.service
+Before=local-fs.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/datapart
+
+[Install]
+WantedBy=local-fs.target

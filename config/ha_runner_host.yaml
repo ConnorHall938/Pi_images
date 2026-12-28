@@ -1,7 +1,9 @@
 include:
   file: trixie-minbase.yaml
 
-# build_host and home_assistant_host on one device, without the kiosk
+# build_host and home_assistant_host on one device, without the kiosk. Boots from an NVMe
+# drive (an SD card works too); the stack's data lives on the datapart layer's /data,
+# which survives reflashing.
 device:
   layer: rpi5
   hostname: ha-runner             # also the runner's name on GitHub, so it doesn't replace build_host's "runner"
@@ -15,9 +17,12 @@ image:
 
 layer:
   growfs: growfs
+  datapart: datapart               # /data: survives reflashing
   runner: git-runner
   builder: rpi_builder
   containers: docker
+  nvr: frigate
+  home: homepage                   # http://ha-runner.local/
   mdns: mdns                       # reachable as ha-runner.local
 
 runner:
@@ -26,15 +31,20 @@ runner:
 
 docker:
   user: ha
+  appdir: /data/app                # on the data partition, so it survives reflashing
   compose: ${@SRCROOT}/resources/ha_config/compose.yaml
-  files: ${@SRCROOT}/resources/ha_config/files   # copied into ~/app/, so ./config:/config in the compose file finds files/config/
-  envfile: ha.env        # from the boot partition (see bootenv), installed as ~/app/.env: camera passwords etc
+  files: ${@SRCROOT}/resources/ha_config/files   # the app directory's starting state: ./config:/config finds files/config/
+  envfile: ha.env        # from the boot partition (see bootenv), installed as .env in the app directory
+  secrets: zigbee2mqtt-secret.yaml=zigbee2mqtt/secret.yaml   # the Zigbee network key
+
+frigate:
+  cameras: ""            # Reolink cameras, eg front=192.168.0.50 drive=192.168.0.51:rtsp
 
 # Secrets are not built in. ./build.py flash copies these from environment/ onto the
 # card's boot partition, and the bootenv layer moves them into place on first boot:
-# the Wi-Fi profile, the runner's token, and ha.env.
+# the Wi-Fi profile, the runner's token, ha.env, the Zigbee network key, and the cameras' login.
 bootenv:
-  files: VM8428755.psk git-runner.token ha.env
+  files: VM8428755.psk git-runner.token ha.env zigbee2mqtt-secret.yaml frigate.env
 
 # Wifi (the profile comes from the boot partition, above)
 ieee80211:

@@ -11,6 +11,14 @@
                                                  flash an image from elsewhere, eg from CI:
                                                  .img, .img.xz, or the run's artifact .zip
     ./build.py clean build_host                  remove the build tree for that config
+    ./build.py backup ha_runner_host             copy the running device's app directory
+                                                 (the docker layer's stack) to
+                                                 environment/backup/; flashing that config
+                                                 then restores the newest one on first boot
+    ./build.py migrate ha_runner_host ~/Downloads/ha_runner_host.zip
+                                                 move a running device onto the NVMe drive
+                                                 fitted to it: back it up, then flash the
+                                                 drive over SSH with the secrets and backup
 
 This repository is one rpi-image-gen source tree, laid out like rpi-image-gen itself:
 
@@ -21,6 +29,7 @@ This repository is one rpi-image-gen source tree, laid out like rpi-image-gen it
                            Secrets are not built into images: flashing copies the files
                            a config lists under bootenv: files: onto the card's boot
                            partition, and the bootenv layer moves them into place at boot.
+                           backup/ holds backups of devices' app directories.
 
 The repository root is handed to rpi-image-gen as the source directory (-S), so its
 layers and config are found automatically, alongside rpi-image-gen's own.
@@ -31,6 +40,7 @@ Add --dry-run (before the command) to print what would run without doing it.
 """
 import argparse
 import contextlib
+import io
 import json
 import os
 import shlex
@@ -38,6 +48,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import zipfile
@@ -51,6 +62,18 @@ BUILD_DIR = ROOT / "build"
 OUTPUT_DIR = ROOT / "output"
 ENV_DIR = ROOT / "environment"
 BOOT_ENV_DIR = "environment"  # on the card's boot partition, where the bootenv layer looks
+BACKUP_DIR = ENV_DIR / "backup"  # ./build.py backup writes here, a folder per config
+# Where flashing puts a backup in the image's root filesystem, for the docker layer to
+# restore on first start
+DEVICE_RESTORE = "var/lib/docker-app/restore.tar.gz"
+# Left out of backups, as paths in the app directory: what the image or the boot
+# partition provides, logs, caches, recordings, and Home Assistant's own backups
+BACKUP_EXCLUDES = (
+    "./compose.yaml", "./compose.d", "./.env", "./.docker-app-started",
+    "./config/home-assistant.log*", "./config/backups", "./config/tts",
+    "./zigbee2mqtt/log",
+    "./frigate/model_cache", "./frigate_media",
+)
 USING_SUBMODULE = "RPI_IMAGE_GEN" not in os.environ
 RPI_IMAGE_GEN = Path(
     os.environ.get("RPI_IMAGE_GEN", ROOT / "rpi-image-gen" / "rpi-image-gen")
@@ -175,16 +198,20 @@ def image_name(config):
     return name
 
 
-def bootenv_files(config):
-    """The config's bootenv: files:, read from the file itself rather than through ig,
-    whose Python modules are Debian only, so that flashing works on any Linux host."""
+def config_settings(config):
+    """The config file's own settings (not its includes), read with PyYAML rather than
+    through ig, whose Python modules are Debian only, so this works on any Linux host."""
     try:
         import yaml
     except ImportError:
         raise ScriptError("reading the config needs PyYAML (python3-pyyaml on Fedora, "
-                          "python3-yaml on Debian), or pass --no-env") from None
-    settings = yaml.safe_load(config.file.read_text()) or {}
-    return str((settings.get("bootenv") or {}).get("files") or "").split()
+                          "python3-yaml on Debian), or pass --no-env --no-backup") from None
+    return yaml.safe_load(config.file.read_text()) or {}
+
+
+def bootenv_files(config):
+    """The config's bootenv: files:."""
+    return str((config_settings(config).get("bootenv") or {}).get("files") or "").split()
 
 
 def env_files(config):
@@ -197,6 +224,20 @@ def env_files(config):
             "(see the .example files there), or pass --no-env to flash without them"
         )
     return [ENV_DIR / name for name in names]
+
+
+def latest_backup(config):
+    """The newest backup of the config's device (./build.py backup), announced, or None."""
+    found = sorted((BACKUP_DIR / config.name).glob("*.tar.gz"))
+    if not found:
+        return None
+    backup = found[-1]
+    hours = (time.time() - backup.stat().st_mtime) / 3600
+    age = f"{hours:.0f} hours" if hours < 48 else f"{hours / 24:.0f} days"
+    print(f"with backup {backup.relative_to(ROOT)} ({backup.stat().st_size / 1024**2:.0f} MiB, "
+          f"taken {age} ago): restored on the device's first start if its app directory "
+          "is new (--no-backup to leave it out)", flush=True)
+    return backup
 
 
 def find_built_image(config, started_at):
@@ -338,21 +379,18 @@ def unmount_partitions(disk_path):
             run(["sudo", "umount", part])
 
 
-def boot_partition(disk_path):
-    """The FAT partition on a freshly flashed disk."""
+def partition(disk_path, fstype, what):
+    """The partition with that filesystem on a freshly flashed disk."""
     output = capture(["lsblk", "--json", "--output", "PATH,TYPE,FSTYPE", disk_path])
     for part in json.loads(output)["blockdevices"]:  # a flat list: the disk, then its partitions
-        if part.get("type") == "part" and part.get("fstype") == "vfat":
+        if part.get("type") == "part" and part.get("fstype") == fstype:
             return part["path"]
-    raise ScriptError(f"no boot (vfat) partition found on {disk_path} after flashing")
+    raise ScriptError(f"no {what} ({fstype}) partition found on {disk_path} after flashing")
 
 
 def copy_env(disk_path, files):
     """Put the secrets on the card's boot partition, for the bootenv layer to install."""
-    # The kernel still has the partitions from before the image was written
-    run(["sudo", "blockdev", "--rereadpt", disk_path])
-    run(["sudo", "udevadm", "settle"])
-    part = "<boot partition>" if dry_run else boot_partition(disk_path)
+    part = "<boot partition>" if dry_run else partition(disk_path, "vfat", "boot")
     unmount_partitions(disk_path)  # in case the desktop has just mounted it
     with tempfile.TemporaryDirectory(prefix="pi-boot-") as mountpoint:
         run(["sudo", "mount", part, mountpoint])
@@ -363,6 +401,24 @@ def copy_env(disk_path, files):
         finally:
             run(["sudo", "umount", mountpoint])
     print(f"copied {', '.join(f.name for f in files)} to {BOOT_ENV_DIR}/ on the boot partition")
+
+
+def copy_backup(disk_path, backup):
+    """Put the backup in the image's root filesystem, where the docker layer finds it. Not
+    on the boot partition with the secrets: that has room for little more than the kernel."""
+    part = "<root partition>" if dry_run else partition(disk_path, "ext4", "root")
+    unmount_partitions(disk_path)
+    with tempfile.TemporaryDirectory(prefix="pi-root-") as mountpoint:
+        run(["sudo", "mount", part, mountpoint])
+        try:
+            if not dry_run and shutil.disk_usage(mountpoint).free < backup.stat().st_size + 2**26:
+                raise ScriptError(f"no room for {backup.name} on the root partition; "
+                                  "the device starts without it")
+            run(["sudo", "install", "-D", "-m", "0600", "-o", "root", "-g", "root",
+                 backup, f"{mountpoint}/{DEVICE_RESTORE}"])
+        finally:
+            run(["sudo", "umount", mountpoint])
+    print(f"copied {backup.name} to /{DEVICE_RESTORE} on the root partition")
 
 
 def image_size(image):
@@ -395,9 +451,10 @@ def write_image(image, disk_path):
             raise ScriptError(f"xz could not decompress {image}; the card is not usable")
 
 
-def flash(image, disk_path, allow_fixed, env=()):
+def flash(image, disk_path, allow_fixed, env=(), backup=None):
     """Write the image (.img or .img.xz) to the disk, then the env files onto its boot
-    partition. Checks the disk again, as a long build can change things."""
+    partition and the backup into its root. Checks the disk again, as a long build can
+    change things."""
     if not dry_run and not image.is_file():
         raise ScriptError(f"{image} not found - build it first")
     size = image_size(image) if image.is_file() else 0
@@ -407,8 +464,14 @@ def flash(image, disk_path, allow_fixed, env=()):
     with timed("flash"):
         write_image(image, disk.path)
         run(["sync"])
+    if env or backup:
+        # The kernel still has the partitions from before the image was written
+        run(["sudo", "blockdev", "--rereadpt", disk.path])
+        run(["sudo", "udevadm", "settle"])
     if env:
         copy_env(disk.path, env)
+    if backup:
+        copy_backup(disk.path, backup)
     print(f"done - safe to remove {disk.path}")
 
 
@@ -428,21 +491,22 @@ def cmd_build(args):
     check_rpi_image_gen()  # before asking about a disk or starting a long build
     target = None
     env = ()
+    backup = None
     if args.flash is not None:
         env = () if args.no_env else env_files(config)  # missing files fail now, not after the build
+        backup = None if args.no_backup else latest_backup(config)
         target = select_target(args.flash, args.allow_fixed)  # choose now, not after the build
     image = build(config)
     if target:
-        flash(image, target, args.allow_fixed, env)
+        flash(image, target, args.allow_fixed, env, backup)
 
 
 def cmd_flash(args):
     config = find_config(args.config)
-    env = ()
-    if not args.no_env:
-        env = env_files(config)
+    env = () if args.no_env else env_files(config)
+    backup = None if args.no_backup else latest_backup(config)
     target = select_target(args.device or "", args.allow_fixed)
-    flash(config.output_image, target, args.allow_fixed, env)
+    flash(config.output_image, target, args.allow_fixed, env, backup)
 
 
 def unpack_artifact(zip_path, into):
@@ -473,11 +537,14 @@ def config_for_image(image, name):
     except ScriptError as err:
         if name:
             raise
-        raise ScriptError(f"{err}; name the config with --config, or pass --no-env") from None
+        raise ScriptError(f"{err}; name the config with --config, "
+                          "or pass --no-env --no-backup") from None
 
 
-def cmd_flash_image(args):
-    image = Path(args.image).expanduser().resolve()
+@contextlib.contextmanager
+def opened_image(path):
+    """The .img or .img.xz to flash, from that or a CI artifact .zip, checksum checked."""
+    image = Path(path).expanduser().resolve()
     if not image.is_file():
         raise ScriptError(f"{image} not found")
     # Unpacked next to the download, not in /tmp, which may be RAM
@@ -487,12 +554,238 @@ def cmd_flash_image(args):
         elif not image.name.endswith((".img", ".img.xz")):
             raise ScriptError(f"{image.name} is not a .img, .img.xz or .zip")
         verify_checksum(image)
-        env = ()
-        if not args.no_env:
+        yield image
+
+
+def cmd_flash_image(args):
+    with opened_image(args.image) as image:
+        config = None
+        if not (args.no_env and args.no_backup):
             config = config_for_image(image, args.config)
-            env = env_files(config)
+        env = () if args.no_env else env_files(config)
+        backup = None if args.no_backup else latest_backup(config)
         target = select_target(args.device or "", args.allow_fixed)
-        flash(image, target, args.allow_fixed, env)
+        flash(image, target, args.allow_fixed, env, backup)
+
+
+REMOTE_BACKUP = """set -eu
+appdir=
+for d in {appdirs}; do
+    if [ -f "$d/compose.yaml" ]; then appdir=$d; break; fi
+done
+[ -n "$appdir" ] || {{ echo "no compose.yaml in {appdirs}" >&2; exit 1; }}
+echo "backing up $appdir on $(hostname); its stack is stopped until that is done" >&2
+systemctl stop docker-app.service
+# Started again however this ends: an error, Ctrl-C, or the connection dropping. Nothing
+# is printed first, as that can fail with the connection gone.
+trap 'systemctl start docker-app.service' EXIT
+trap 'exit 1' HUP INT TERM
+tar -C "$appdir" --anchored {excludes} -czf - .
+{after}"""
+
+
+def device_host(config, settings, host):
+    """Where to SSH to: --host, or the config's user1@<hostname>.local."""
+    if host:
+        return host
+    device = settings.get("device") or {}
+    if not device.get("hostname"):
+        raise ScriptError(f"'{config.name}' sets no device: hostname:; pass --host USER@HOST")
+    return (f"{device['user1']}@" if device.get("user1") else "") + f"{device['hostname']}.local"
+
+
+def ssh(host, remote_command, **kwargs):
+    return subprocess.run(["ssh", "-o", "BatchMode=yes", host, remote_command], **kwargs)
+
+
+def take_backup(config, settings, host, extra_excludes=(), keep_stopped=False):
+    """Copy the device's app directory, with its stack stopped so that the databases in it
+    are consistent, to environment/backup/<config>/<date>.tar.gz. The stack starts again
+    afterwards, unless keep_stopped (and the backup worked on the device's side)."""
+    docker = settings.get("docker") or {}
+    if not docker.get("compose"):
+        raise ScriptError(f"'{config.name}' has no docker stack (docker: compose:) to back up")
+    user = docker.get("user") or "docker-user"
+    # Where the config keeps it, or where an older image did
+    appdirs = [d for d in (docker.get("appdir"), f"/home/{user}/app") if d]
+    excludes = [*BACKUP_EXCLUDES, *("./" + e.removeprefix("./").strip("/") for e in extra_excludes)]
+    script = REMOTE_BACKUP.format(
+        appdirs=" ".join(shlex.quote(d) for d in appdirs),
+        excludes=" ".join(shlex.quote(f"--exclude={e}") for e in excludes),
+        after="trap - EXIT  # the stack stays stopped\n" if keep_stopped else "",
+    )
+    folder = BACKUP_DIR / config.name
+    backup = folder / time.strftime("%Y%m%d-%H%M%S.tar.gz")
+    print(f"$ ssh -o BatchMode=yes {host} 'sudo sh -c ...' > {backup.relative_to(ROOT)}", flush=True)
+    if dry_run:
+        print(script)
+        return None
+    folder.mkdir(parents=True, exist_ok=True)
+    partial = backup.with_name(backup.name + ".part")
+    try:
+        with open(partial, "wb", opener=lambda path, flags: os.open(path, flags, 0o600)) as out:
+            if ssh(host, "sudo sh -c " + shlex.quote(script), stdout=out).returncode != 0:
+                raise ScriptError(f"the backup failed (see above). It needs SSH to {host} as a "
+                                  "user with passwordless sudo; pass --host USER@HOST for another")
+        with tarfile.open(partial, "r:gz") as archive:  # reads it all, so a cut-off one fails here
+            names = archive.getnames()
+        tops = sorted({n.removeprefix("./").split("/")[0] for n in names} - {"", "."})
+        if not tops:
+            raise ScriptError("the backup is empty")
+        partial.rename(backup)
+    finally:
+        partial.unlink(missing_ok=True)
+    print(f"{backup.relative_to(ROOT)}: {backup.stat().st_size / 1024**2:.1f} MiB, "
+          f"{len(names)} entries: {', '.join(tops)}", flush=True)
+    return backup
+
+
+def cmd_backup(args):
+    config = find_config(args.config)
+    settings = config_settings(config)
+    host = device_host(config, settings, args.host)
+    if take_backup(config, settings, host, args.exclude):
+        print(f"./build.py flash {config.name} (and build --flash, flash-image, migrate) restores it")
+
+
+# --- migrating a device onto a disk fitted to it ----------------------------------
+
+# Run on the device as root, with a tar of environment/<files> and restore.tar.gz on stdin,
+# after the image has been written to the disk
+REMOTE_PLACE = """set -eu
+dev={device}
+blockdev --rereadpt "$dev"
+udevadm settle
+part() {{ lsblk -nrpo PATH,TYPE,FSTYPE "$dev" | awk -v t="$1" '$2 == "part" && $3 == t {{ print $1; exit }}'; }}
+boot=$(part vfat)
+root=$(part ext4)
+if [ -z "$boot" ] || [ -z "$root" ]; then
+    echo "no boot (vfat) and root (ext4) partitions on $dev after writing the image" >&2
+    exit 1
+fi
+work=$(mktemp -d)
+trap 'umount -q "$work/mnt" 2>/dev/null || true; rm -rf "$work"' EXIT
+mkdir "$work/in" "$work/mnt"
+tar -xf - -C "$work/in"
+if [ -d "$work/in/environment" ]; then
+    mount "$boot" "$work/mnt"
+    install -d "$work/mnt/{boot_env}"
+    install -m 0600 "$work/in/environment/"* "$work/mnt/{boot_env}/"
+    umount "$work/mnt"
+    echo "copied $(ls "$work/in/environment" | tr '\\n' ' ')to {boot_env}/ on the boot partition" >&2
+fi
+if [ -f "$work/in/restore.tar.gz" ]; then
+    mount "$root" "$work/mnt"
+    install -D -m 0600 -o root -g root "$work/in/restore.tar.gz" "$work/mnt/{restore}"
+    umount "$work/mnt"
+    echo "copied the backup to /{restore} on the root partition" >&2
+fi
+"""
+
+
+def remote_disk(host, device):
+    """The disk on the device to write to, checked: (size in bytes, description)."""
+    result = ssh(host, "lsblk --json --bytes --list --output PATH,TYPE,SIZE,MODEL,MOUNTPOINT "
+                 + shlex.quote(device), text=True, capture_output=True)
+    if result.returncode != 0:
+        if "not a block device" in result.stderr or "No such file" in result.stderr \
+                or "does not exist" in result.stderr or "not found" in result.stderr:
+            raise ScriptError(
+                f"{host} has no {device}. Fit the NVMe drive and start the Pi from its SD card "
+                "as usual. If the drive is on the official M.2 HAT+ it shows up by itself; on "
+                "another board, add dtparam=pciex1 to /boot/firmware/config.txt there and reboot")
+        raise ScriptError(f"could not look at {device} on {host}:\n{result.stderr.strip()}")
+    entries = json.loads(result.stdout)["blockdevices"]
+    disk = entries[0]
+    if disk.get("type") not in ("disk", "loop"):
+        raise ScriptError(f"{device} on {host} is not a whole disk")
+    mounted = [e["mountpoint"] for e in entries if e.get("mountpoint")]
+    if mounted:
+        raise ScriptError(f"{device} on {host} is in use (mounted on {', '.join(mounted)}); "
+                          "it is not the drive to write to, or unmount it first")
+    size = int(disk["size"])
+    model = (disk.get("model") or "").strip() or "unknown model"
+    return size, f"{device} on {host} ({size / 1000**3:.0f} GB, {model})"
+
+
+def remote_write(host, device, image):
+    """Stream the image to the device's disk; an .xz one is sent compressed."""
+    dd = f"sudo dd of={shlex.quote(device)} bs=4M iflag=fullblock conv=fsync status=progress"
+    remote = f"xz -dc | {dd}" if image.suffix == ".xz" else dd
+    print(f"$ ssh {host} {shlex.quote(remote)} < {image.name}", flush=True)
+    if dry_run:
+        return
+    with open(image, "rb") as source:
+        if ssh(host, remote, stdin=source).returncode != 0:
+            raise ScriptError(f"writing the image to {device} on {host} failed (see above)")
+
+
+def remote_place(host, device, env, backup):
+    """Put the secrets on the device's new boot partition and the backup in its root."""
+    print(f"$ ssh {host} 'sudo sh -c ...' (secrets and backup onto {device})", flush=True)
+    if dry_run:
+        return
+    payload = io.BytesIO()
+    with tarfile.open(fileobj=payload, mode="w") as archive:
+        for path in env:
+            archive.add(path, arcname=f"environment/{path.name}")
+        if backup:
+            archive.add(backup, arcname="restore.tar.gz")
+    script = REMOTE_PLACE.format(device=shlex.quote(device), boot_env=BOOT_ENV_DIR,
+                                 restore=DEVICE_RESTORE)
+    if ssh(host, "sudo sh -c " + shlex.quote(script), input=payload.getvalue()).returncode != 0:
+        raise ScriptError(f"putting the secrets and backup on {device} on {host} failed")
+
+
+def confirm(question):
+    if not sys.stdin.isatty():
+        raise ScriptError("not running interactively; pass --yes to go ahead without asking")
+    return input(question).strip().lower() in ("y", "yes")
+
+
+def cmd_migrate(args):
+    config = find_config(args.config)
+    settings = config_settings(config)
+    host = device_host(config, settings, args.host)
+    has_stack = bool((settings.get("docker") or {}).get("compose"))
+    env = () if args.no_env else env_files(config)
+    with opened_image(args.image) as image:
+        size, target = remote_disk(host, args.device)
+        needed = image_size(image)
+        if size < needed:
+            raise ScriptError(f"{target} is smaller than the image ({size} < {needed} bytes)")
+        backing_up = has_stack and not args.no_backup
+        print(f"\nThis will, on {host}:")
+        if backing_up:
+            print("  - stop the Docker stack and back it up to environment/backup/; the stack then "
+                  "stays stopped, so nothing changes after the backup")
+        print(f"  - ERASE {target} and write {image.name} to it")
+        print(f"  - put {'the secrets' if env else 'no secrets'} on it"
+              + (", and the backup, to restore on its first start" if backing_up else ""))
+        print("The SD card is left as it is: put it back in to go back to the old system.")
+        if not args.yes and not dry_run and not confirm("Go ahead? [y/N] "):
+            raise ScriptError("cancelled; nothing changed")
+        backup = take_backup(config, settings, host, args.exclude, keep_stopped=True) \
+            if backing_up else None
+        try:
+            with timed("write"):
+                remote_write(host, args.device, image)
+            if env or backup:
+                remote_place(host, args.device, env, backup)
+        except (ScriptError, KeyboardInterrupt):
+            if backing_up:
+                print(f"\nThe stack on {host} is still stopped. It starts again when the Pi "
+                      f"restarts, or now with: ssh {host} sudo systemctl start docker-app",
+                      file=sys.stderr)
+            raise
+    name = host.rpartition("@")[2]
+    print(f"\nDone: {target} holds the new system.")
+    print(f"Next: power the Pi off, take the SD card out (keep it), and power it on. It starts "
+          f"from the NVMe drive and comes back as {name} in a few minutes.")
+    print(f"It has a new SSH host key, so first: ssh-keygen -R {name}")
+    if not dry_run and sys.stdin.isatty() and confirm(f"Power {name} off now? [y/N] "):
+        ssh(host, "sudo systemctl poweroff")
+        print("Powering off. Wait for the green light to stop flashing before taking the SD out.")
 
 
 def cmd_clean(args):
@@ -531,6 +824,9 @@ def parse_args(argv):
                           help="allow flashing a disk that does not look removable")
     building.add_argument("--no-env", action="store_true",
                           help="don't copy the config's environment/ files onto the card")
+    building.add_argument("--no-backup", action="store_true",
+                          help="don't put the newest backup from environment/backup/ "
+                               "in the image")
     building.set_defaults(func=cmd_build)
 
     flashing = commands.add_parser("flash", help="flash an image that is already built")
@@ -541,6 +837,9 @@ def parse_args(argv):
                           help="allow flashing a disk that does not look removable")
     flashing.add_argument("--no-env", action="store_true",
                           help="don't copy the config's environment/ files onto the card")
+    flashing.add_argument("--no-backup", action="store_true",
+                          help="don't put the newest backup from environment/backup/ "
+                               "in the image")
     flashing.set_defaults(func=cmd_flash)
 
     flashing_image = commands.add_parser(
@@ -555,7 +854,38 @@ def parse_args(argv):
                                 help="allow flashing a disk that does not look removable")
     flashing_image.add_argument("--no-env", action="store_true",
                                 help="don't copy the config's environment/ files onto the card")
+    flashing_image.add_argument("--no-backup", action="store_true",
+                                help="don't put the newest backup from environment/backup/ "
+                                     "in the image")
     flashing_image.set_defaults(func=cmd_flash_image)
+
+    backing_up = commands.add_parser(
+        "backup", help="copy a running device's app directory (the docker layer's stack)")
+    backing_up.add_argument("config", help="the device's config, e.g. ha_runner_host")
+    backing_up.add_argument("--host", metavar="USER@HOST",
+                            help="where to SSH to (default: the config's user1@<hostname>.local)")
+    backing_up.add_argument("--exclude", metavar="PATH", action="append", default=[],
+                            help="leave out this path in the app directory, eg frigate "
+                                 "(repeatable; tar patterns)")
+    backing_up.set_defaults(func=cmd_backup)
+
+    migrating = commands.add_parser(
+        "migrate", help="move a running device onto an NVMe drive fitted to it, with its data")
+    migrating.add_argument("config", help="the config to put on the drive, e.g. ha_runner_host")
+    migrating.add_argument("image", help="its image: .img, .img.xz or a CI artifact .zip")
+    migrating.add_argument("--host", metavar="USER@HOST",
+                           help="where to SSH to (default: the config's user1@<hostname>.local)")
+    migrating.add_argument("--device", default="/dev/nvme0n1",
+                           help="the disk on the device to write to (default: %(default)s)")
+    migrating.add_argument("--exclude", metavar="PATH", action="append", default=[],
+                           help="leave this path in the app directory out of the backup "
+                                "(repeatable)")
+    migrating.add_argument("--no-env", action="store_true",
+                           help="don't put the config's environment/ files on the drive")
+    migrating.add_argument("--no-backup", action="store_true",
+                           help="don't back up the stack or restore it on the drive")
+    migrating.add_argument("--yes", action="store_true", help="don't ask before erasing the drive")
+    migrating.set_defaults(func=cmd_migrate)
 
     cleaning = commands.add_parser("clean", help="remove the build tree for a config")
     cleaning.add_argument("config", help="config name, e.g. build_host")

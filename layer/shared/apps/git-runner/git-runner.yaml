@@ -117,3 +117,7 @@ mmdebstrap:
       envsubst "$vars" < ${IGconf_runner_assetdir}/git-runner-setup.service.tpl > $1/etc/systemd/system/git-runner-setup.service
       envsubst "$vars" < ${IGconf_runner_assetdir}/git-runner.service.tpl > $1/etc/systemd/system/git-runner.service
       $BDEBSTRAP_HOOKS/enable-units "$1" git-runner-setup git-runner
+      # A card on the homepage layer's page, if it is there
+      install -d -m 0755 "$1/etc/homepage.d"
+      printf '%s\n' "name=GitHub runner" "description=Runs workflows for ${RUNNER_REPO#https://github.com/}" \
+        "url=$RUNNER_REPO/actions" "check=unit:git-runner" "order=80" > "$1/etc/homepage.d/git-runner.conf"

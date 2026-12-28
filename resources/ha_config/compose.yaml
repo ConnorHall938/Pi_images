@@ -1,13 +1,13 @@
-# Home Assistant stack. Installed as ~/app/compose.yaml on the device, so every
-# ./path below is relative to ~/app/ (which is the docker layer's `files:` directory).
+# Home Assistant stack, run by the docker layer. Installed as compose.yaml in the app
+# directory (the docker layer's appdir), so every ./path below is relative to it; files/
+# here is its starting state. Frigate is added to the same stack by the frigate layer.
 #
-# Optional settings go in ~/app/.env, which comes from environment/ha.env (git-ignored;
+# Optional settings go in .env there, which comes from environment/ha.env (git-ignored;
 # the docker layer's `envfile:`). Copy environment/ha.env.example to start:
 #   ZIGBEE_DEVICE=/dev/serial/by-id/usb-...    a different Zigbee coordinator (default: the Sonoff dongle below)
-#   FRIGATE_RTSP_PASSWORD=...                  camera password, used as {FRIGATE_RTSP_PASSWORD} in
-#                                              frigate/config.yml (Frigate won't start if the config
-#                                              names a variable that is not set here)
 #   TZ=Europe/London
+#
+# homepage.* labels give a service a card on the homepage layer's page (see its README).
 
 services:
   homeassistant:
@@ -21,6 +21,11 @@ services:
       TZ: ${TZ:-Europe/London}
     depends_on:
       - mosquitto
+    labels:
+      homepage.name: Home Assistant
+      homepage.description: Home automation
+      homepage.port: "8123"
+      homepage.order: "10"
 
   mosquitto:
     image: eclipse-mosquitto:2
@@ -29,7 +34,13 @@ services:
       - "127.0.0.1:1883:1883"     # for Home Assistant (host network); the other containers use the service name
     volumes:
       - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
-      - mosquitto_data:/mosquitto/data
+      - ./mosquitto/data:/mosquitto/data
+    labels:
+      homepage.name: Mosquitto
+      homepage.description: MQTT broker
+      homepage.note: Port 1883, for the services on this device only
+      homepage.check: tcp:1883
+      homepage.order: "40"
 
   zigbee2mqtt:
     image: koenkk/zigbee2mqtt:latest
@@ -48,28 +59,8 @@ services:
       TZ: ${TZ:-Europe/London}
     depends_on:
       - mosquitto
-
-  frigate:
-    image: ghcr.io/blakeblackshear/frigate:stable
-    restart: unless-stopped
-    shm_size: 256mb
-    ports:
-      - "8971:8971"               # web UI (authenticated)
-      - "127.0.0.1:5000:5000"     # unauthenticated API, for Home Assistant's Frigate integration
-      - "8554:8554"               # RTSP restream
-    volumes:
-      - ./frigate:/config
-      - ./frigate_media:/media/frigate
-      - /etc/localtime:/etc/localtime:ro
-      - type: tmpfs
-        target: /tmp/cache
-        tmpfs:
-          size: 1000000000
-    environment:
-      TZ: ${TZ:-Europe/London}
-      FRIGATE_RTSP_PASSWORD: ${FRIGATE_RTSP_PASSWORD:-}
-    depends_on:
-      - mosquitto
-
-volumes:
-  mosquitto_data:
+    labels:
+      homepage.name: Zigbee2MQTT
+      homepage.description: Zigbee devices and pairing
+      homepage.port: "8080"
+      homepage.order: "30"

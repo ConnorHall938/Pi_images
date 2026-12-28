@@ -2,7 +2,7 @@
 
 Keeps secrets out of the image. Wi-Fi passwords, tokens and `.env` files go onto the card's boot partition after flashing, not into the build. Early on every boot, this layer moves each one from there to where it belongs, then shreds it from the card. An image can then be shared or published without giving anything away, and one image can serve several devices with different secrets.
 
-Shared: the kiosk, git-runner and docker layers depend on it, so it is pulled in automatically.
+Shared: the kiosk, git-runner, docker and frigate layers depend on it, so it is pulled in automatically.
 
 ## Using it
 
@@ -21,14 +21,16 @@ To change a secret later, put the new file there and reboot, or edit the install
 
 ## Where files go
 
-Each file goes where the first rule that matches its name says. Rules are lines in `/etc/bootenv.d/*.conf` in the image. Only `iwd.conf` is a file in this layer (`bootenv.d/customize.overlay/`). The other layers generate theirs during the build, with a `printf` in a hook in their yaml, because the paths depend on their variables (user names, `envfile`). So `kiosk.conf`, `git-runner.conf` and `docker.conf` exist only in the built image:
+Each file goes where the first rule that matches its name says. Rules are lines in `/etc/bootenv.d/*.conf` in the image. Only `iwd.conf` is a file in this layer (`bootenv.d/customize.overlay/`). The other layers generate theirs during the build, with a `printf` in a hook in their yaml, because the paths depend on their variables (user names, `envfile`). So `kiosk.conf`, `git-runner.conf`, `docker.conf` and `frigate.conf` exist only in the built image:
 
 | File on the card  | Installed as                     | Rule from |
 |-------------------|----------------------------------|-----------|
 | `*.psk`, `*.open`, `*.8021x` | `/var/lib/iwd/<name>` (root, 0600): an iwd Wi-Fi profile, named after the network | this layer |
 | `kiosk.env`       | `/etc/kiosk/kiosk.env` (root:kiosk user, 0640) | kiosk (`envfile`) |
 | `git-runner.token` | `~runner/runner.token` (runner user, 0600) | git-runner (`token_file`) |
-| `docker.env`      | `~user/app/.env` (the user, 0600) | docker (`envfile`; `ha.env` in `home_assistant_host`) |
+| `docker.env`      | `.env` in the app directory (the user, 0600) | docker (`envfile`; `ha.env` in the Home Assistant configs) |
+| `NAME` from `secrets` | its `PATH` in the app directory (the user, 0600) | docker (`secrets`; `zigbee2mqtt-secret.yaml` goes to `zigbee2mqtt/secret.yaml`) |
+| `frigate.env`     | the app directory (the stack's user, 0600) | frigate (`envfile`) |
 
 A rule is `PATTERN DEST OWNER[:GROUP] MODE`, where `PATTERN` is a shell pattern for the file's name and a `DEST` that ends in `/` is a directory:
 

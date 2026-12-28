@@ -1,12 +1,14 @@
 # METABEGIN
 # X-Env-Layer-Name: docker
-# X-Env-Layer-Version: 1.0.0
+# X-Env-Layer-Version: 1.1.0
 # X-Env-Layer-Category: container
 # X-Env-Layer-Desc: Runs a Docker Compose stack at boot as a dedicated user. Builds
 #  on the docker-debian-trixie engine layer: makes the user (a member of the docker
-#  group), installs the config's compose file into that user's home, and enables a
-#  systemd service that brings it up once the network and clock are ready. Images
-#  are pulled on first boot, not baked into the image.
+#  group), puts the config's compose file and starting files in the image, and
+#  enables a systemd service that copies them into the app directory (keeping
+#  anything already there) and brings the stack up once the network and clock are
+#  ready. Other layers add services through compose.d/. Images are pulled on
+#  first boot, not baked into the image.
 # X-Env-Layer-Requires: docker-debian-trixie,device-user-admin,systemd-net-min,systemd-timesyncd,bootenv
 #
 # X-Env-VarPrefix: docker
@@ -23,21 +25,34 @@
 # X-Env-Var-user-Valid: regex:^[a-z_][a-z0-9_-]*$
 # X-Env-Var-user-Set: y
 #
+# X-Env-Var-appdir:
+# X-Env-Var-appdir-Desc: Directory on the device that holds the stack: the
+#  compose file, the starting files and everything the containers keep in
+#  relative bind mounts. Empty means ~/app/ of the user. Put it on a disk that
+#  survives reflashing (eg the datapart layer's /data) to keep the containers'
+#  data. No spaces.
+# X-Env-Var-appdir-Required: n
+# X-Env-Var-appdir-Valid: regex:^(/[^ ]+)?$
+# X-Env-Var-appdir-Set: y
+#
 # X-Env-Var-compose:
 # X-Env-Var-compose-Desc: Absolute path to the compose file on the build host (eg
 #  a file under the repo's resources/ folder). Required: this layer exists to run
-#  it. Installed as compose.yaml in the user's ~/app/ and started at boot. The
-#  build fails if it is unset or the file does not exist. No spaces in the path.
+#  it. Installed as compose.yaml in the app directory, replacing the old one on
+#  every start, and started at boot. Services with homepage.* labels are added to
+#  the homepage layer's page. The build fails if it is unset or the file does not
+#  exist. No spaces in the path.
 # X-Env-Var-compose-Required: y
 # X-Env-Var-compose-Valid: regex:^/[^ ]+$
 # X-Env-Var-compose-Set: y
 #
 # X-Env-Var-files:
 # X-Env-Var-files-Desc: Absolute path to a directory on the build host whose
-#  contents are copied into the user's ~/app/, next to compose.yaml, so relative
-#  bind mounts in the compose file (eg ./config:/config) resolve to them. Owned
-#  by the user. Symlinks in it are followed. Optional; if set but not a
-#  directory, the build fails. No spaces in the path.
+#  contents are the starting state of the app directory, next to compose.yaml,
+#  so relative bind mounts in the compose file (eg ./config:/config) resolve to
+#  them. Copied in on every start without replacing anything already there.
+#  Symlinks in it are followed. Optional; if set but not a directory, the build
+#  fails. No spaces in the path.
 # X-Env-Var-files-Required: n
 # X-Env-Var-files-Valid: regex:^(/[^ ]+)?$
 # X-Env-Var-files-Set: y
@@ -47,11 +62,19 @@
 #  that should not be in the image such as passwords, which docker compose reads
 #  for ${KEY} in the compose file. It is not built in: put it in the boot
 #  partition's environment/ folder and the bootenv layer installs it on boot as
-#  ~/app/.env, readable only by the user, replacing any .env from files. Empty for
-#  none.
+#  .env in the app directory, readable only by the user. Empty for none.
 # X-Env-Var-envfile-Required: n
 # X-Env-Var-envfile-Valid: regex:^[A-Za-z0-9._-]*$
 # X-Env-Var-envfile-Set: y
+#
+# X-Env-Var-secrets:
+# X-Env-Var-secrets-Desc: Other secret files for the stack, space separated, each
+#  NAME=PATH: the file NAME in the boot partition's environment/ folder is
+#  installed by the bootenv layer at PATH, relative to the app directory,
+#  readable only by the user (eg zigbee2mqtt-secret.yaml=zigbee2mqtt/secret.yaml).
+# X-Env-Var-secrets-Required: n
+# X-Env-Var-secrets-Valid: regex:^([A-Za-z0-9._-]+=[A-Za-z0-9._-][A-Za-z0-9._/-]*( |$))*$
+# X-Env-Var-secrets-Set: y
 # METAEND
 ---
 mmdebstrap:
@@ -68,21 +91,35 @@ mmdebstrap:
       [ -n "${IGconf_docker_compose:-}" ] || { echo "docker: compose is not set" >&2; exit 1; }
       [ -f "$IGconf_docker_compose" ] || { echo "docker: compose file not found: $IGconf_docker_compose" >&2; exit 1; }
       export DOCKER_USER="$IGconf_docker_user"
-      export DOCKER_APPDIR="/home/$IGconf_docker_user/app"
-      install -d -m 0755 "$1$DOCKER_APPDIR"
-      # Supporting files first, so compose is never overwritten by one of them
+      export DOCKER_APPDIR="${IGconf_docker_appdir:-/home/$IGconf_docker_user/app}"
+      # The image keeps the starting state here; docker-app-seed copies it into the app
+      # directory at start, so an app directory on a persistent disk keeps its data
+      seed=/usr/local/share/docker-app
+      install -d -m 0755 "$1$seed" "$1$seed/compose.d"
       if [ -n "${IGconf_docker_files:-}" ]; then
         [ -d "$IGconf_docker_files" ] || { echo "docker: files directory not found: $IGconf_docker_files" >&2; exit 1; }
         # -L: a symlink in the directory is copied as what it points to, so files can
         # link to content elsewhere in the repo (eg a git submodule)
-        cp -RL --preserve=mode,timestamps "$IGconf_docker_files"/. "$1$DOCKER_APPDIR"/
+        cp -RL --preserve=mode,timestamps "$IGconf_docker_files"/. "$1$seed"/
       fi
-      install -m 0644 "$IGconf_docker_compose" "$1$DOCKER_APPDIR/compose.yaml"
-      # The .env comes off the boot partition at boot (bootenv layer), not the build
-      if [ -n "${IGconf_docker_envfile:-}" ]; then
-        install -d -m 0755 "$1/etc/bootenv.d"
-        printf '%s  %s/.env  %s:%s  0600\n' "$IGconf_docker_envfile" "$DOCKER_APPDIR" "$DOCKER_USER" "$DOCKER_USER" > "$1/etc/bootenv.d/docker.conf"
-      fi
-      chroot $1 chown -R "$DOCKER_USER:$DOCKER_USER" "$DOCKER_APPDIR"
-      envsubst '$DOCKER_USER $DOCKER_APPDIR' < ${IGconf_docker_assetdir}/docker-app.service.tpl > $1/etc/systemd/system/docker-app.service
+      install -m 0644 "$IGconf_docker_compose" "$1$seed/compose.yaml"
+      # Secrets come off the boot partition at boot (bootenv layer), not the build
+      install -d -m 0755 "$1/etc/bootenv.d"
+      {
+        if [ -n "${IGconf_docker_envfile:-}" ]; then
+          printf '%s  %s/.env  %s:%s  0600\n' "$IGconf_docker_envfile" "$DOCKER_APPDIR" "$DOCKER_USER" "$DOCKER_USER"
+        fi
+        for secret in ${IGconf_docker_secrets:-}; do
+          case "${secret#*=}" in /*|*..*) echo "docker: secret path must be relative, without ..: $secret" >&2; exit 1 ;; esac
+          printf '%s  %s/%s  %s:%s  0600\n' "${secret%%=*}" "$DOCKER_APPDIR" "${secret#*=}" "$DOCKER_USER" "$DOCKER_USER"
+        done
+      } > "$1/etc/bootenv.d/docker.conf"
+      # Services with homepage.* labels get a card on the homepage layer's page
+      install -d -m 0755 "$1/etc/homepage.d"
+      python3 ${IGconf_docker_assetdir}/homepage-from-compose "$IGconf_docker_compose" "$1/etc/homepage.d"
+      vars='$DOCKER_USER $DOCKER_APPDIR'
+      envsubst "$vars" < ${IGconf_docker_assetdir}/docker-app-seed.tpl > "$1/usr/local/sbin/docker-app-seed"
+      envsubst "$vars" < ${IGconf_docker_assetdir}/docker-app.tpl > "$1/usr/local/bin/docker-app"
+      chmod 0755 "$1/usr/local/sbin/docker-app-seed" "$1/usr/local/bin/docker-app"
+      envsubst "$vars" < ${IGconf_docker_assetdir}/docker-app.service.tpl > $1/etc/systemd/system/docker-app.service
       $BDEBSTRAP_HOOKS/enable-units "$1" docker-app

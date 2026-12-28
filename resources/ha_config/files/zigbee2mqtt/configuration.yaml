@@ -1,6 +1,6 @@
-# Starting configuration. Zigbee2MQTT rewrites this file at runtime (it generates
-# the network keys on first start, and records paired devices), so it is only the
-# starting state; changes made on the device are not put back here.
+# Starting configuration. Zigbee2MQTT rewrites this file at runtime (it records settings
+# changed in its UI), so it is only the starting state; changes made on the device are
+# not put back here. The copy on the device is kept when the image is replaced.
 homeassistant:
   enabled: true
 
@@ -17,6 +17,15 @@ serial:
   adapter: ember      # Sonoff Dongle Plus V2 (Silicon Labs EFR32MG21). Remove it if it is not detected
 
 advanced:
-  network_key: GENERATE
-  pan_id: GENERATE
-  ext_pan_id: GENERATE
+  # The Zigbee network. These must match what the dongle has stored: if they differ,
+  # Zigbee2MQTT forms a new network and every device has to be paired again. So they are
+  # fixed, not GENERATE, and a fresh start (new disk, lost data) rejoins the same network.
+  #
+  # The key is secret, so it is not here: it comes from environment/zigbee2mqtt-secret.yaml,
+  # which the docker layer's `secrets` installs as secret.yaml next to this file. Without it
+  # Zigbee2MQTT stops with an error rather than starting a new network.
+  network_key: '!secret.yaml network_key'
+  # Not secret: every device on the network broadcasts them.
+  pan_id: 18368
+  ext_pan_id: [100, 49, 187, 157, 237, 197, 22, 138]
+  channel: 11

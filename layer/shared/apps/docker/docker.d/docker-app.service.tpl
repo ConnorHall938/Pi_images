@@ -10,9 +10,10 @@ Requires=systemd-time-wait-sync.service
 Type=oneshot
 RemainAfterExit=yes
 User=$DOCKER_USER
-WorkingDirectory=$DOCKER_APPDIR
-ExecStart=/usr/bin/docker compose up -d --remove-orphans
-ExecStop=/usr/bin/docker compose down
+# + runs it as root: the app directory may be new, on a disk that has just been mounted
+ExecStartPre=+/usr/local/sbin/docker-app-seed
+ExecStart=/usr/local/bin/docker-app up -d --remove-orphans
+ExecStop=/usr/local/bin/docker-app down
 TimeoutStartSec=0
 
 [Install]

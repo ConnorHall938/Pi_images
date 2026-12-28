@@ -1,0 +1,36 @@
+# METABEGIN
+# X-Env-Layer-Name: homepage
+# X-Env-Layer-Version: 1.0.0
+# X-Env-Layer-Category: app
+# X-Env-Layer-Desc: A start page on port 80 with a card for each service on the
+#  device: a link and whether it is up. Other layers register a service by writing
+#  an entry to /etc/homepage.d/ (the docker layer does it for compose services
+#  with homepage.* labels). Installs a small Python service, homepage, standard
+#  library only.
+# X-Env-Layer-Requires: systemd-net-min
+#
+# X-Env-VarPrefix: homepage
+#
+# X-Env-Var-assetdir: ${DOTD}
+# X-Env-Var-assetdir-Required: n
+# X-Env-Var-assetdir-Valid: dir
+# X-Env-Var-assetdir-Set: y
+#
+# X-Env-Var-port: 80
+# X-Env-Var-port-Desc: Port to serve the page on, on every address.
+# X-Env-Var-port-Required: n
+# X-Env-Var-port-Valid: regex:^[0-9]+$
+# X-Env-Var-port-Set: y
+# METAEND
+---
+mmdebstrap:
+  packages:
+    - python3
+  customize-hooks:
+    - |
+      set -eu
+      export HOMEPAGE_PORT="$IGconf_homepage_port"
+      install -d -m 0755 "$1/etc/homepage.d"
+      install -D -m 0755 ${IGconf_homepage_assetdir}/homepage "$1/usr/local/bin/homepage"
+      envsubst '$HOMEPAGE_PORT' < ${IGconf_homepage_assetdir}/homepage.service.tpl > $1/etc/systemd/system/homepage.service
+      $BDEBSTRAP_HOOKS/enable-units "$1" homepage

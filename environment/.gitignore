@@ -3,3 +3,5 @@
 *.psk
 *.token
 *.env
+*-secret.yaml
+backup/

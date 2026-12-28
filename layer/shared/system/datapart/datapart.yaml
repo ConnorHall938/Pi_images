@@ -1,0 +1,49 @@
+# METABEGIN
+# X-Env-Layer-Name: datapart
+# X-Env-Layer-Version: 1.0.0
+# X-Env-Layer-Category: system
+# X-Env-Layer-Desc: A data partition on the boot disk that survives the disk being
+#  reflashed. It starts at a fixed place (start), past the end of the image, so
+#  writing a new image leaves its contents alone; early at every boot this layer
+#  adds it back to the partition table if the new image's table lacks it, makes a
+#  filesystem on it the first time, and mounts it. Root grows up to it (growfs).
+# X-Env-Layer-RequiresProvider: systemd
+#
+# X-Env-VarPrefix: datapart
+#
+# X-Env-Var-start: 64
+# X-Env-Var-start-Desc: Where the data partition starts, in GiB from the start of
+#  the disk. Boot and root fit before it, so it caps root's size. It must be the
+#  same in every image written to the disk, or the old data is not found. A disk
+#  with less than 1 GiB past it gets no data partition.
+# X-Env-Var-start-Required: n
+# X-Env-Var-start-Valid: regex:^[1-9][0-9]*$
+# X-Env-Var-start-Set: y
+#
+# X-Env-Var-label: pidata
+# X-Env-Var-label-Desc: ext4 label of the data filesystem. A partition at start
+#  whose filesystem has another label, or is not ext4, is left alone.
+# X-Env-Var-label-Required: n
+# X-Env-Var-label-Valid: regex:^[A-Za-z0-9_-]{1,16}$
+# X-Env-Var-label-Set: y
+#
+# X-Env-Var-mount: /data
+# X-Env-Var-mount-Desc: Where to mount it.
+# X-Env-Var-mount-Required: n
+# X-Env-Var-mount-Valid: regex:^/[^ ]+$
+# X-Env-Var-mount-Set: y
+# METAEND
+---
+mmdebstrap:
+  packages:
+    - e2fsprogs
+    - fdisk
+  customize-hooks:
+    # The script and the unit come from datapart.d/customize.overlay/
+    - |
+      set -eu
+      printf '%s\n' "DATAPART_START_GIB=$IGconf_datapart_start" "DATAPART_LABEL=$IGconf_datapart_label" \
+        "DATAPART_MOUNT=$IGconf_datapart_mount" > "$1/etc/default/datapart"
+      install -d -m 0755 "$1$IGconf_datapart_mount"
+      chmod 755 "$1/usr/local/sbin/datapart"
+    - $BDEBSTRAP_HOOKS/enable-units "$1" datapart

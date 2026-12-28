@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""Installed by the homepage layer; run by homepage.service. Serves a start page with a
+card for each service registered in /etc/homepage.d/, and /status.json with whether each
+one is up. Standard library only.
+
+An entry is a file /etc/homepage.d/<id>.conf of key=value lines:
+
+    name=Home Assistant          required
+    description=Home automation
+    port=8123                    link to this port on the address the page was opened with
+    scheme=https                 for that link (default http)
+    path=/ui/                    for that link (default /)
+    url=https://example.com/     an absolute link instead
+    check=tcp:8123               how to tell it is up: tcp:<port> on this device, or
+                                 unit:<systemd unit>, or none (default: tcp:<port>)
+    order=10                     cards are sorted by this, then name (default 50)
+    note=Only for this device    a line under the description
+
+Entries are read on every request, so a new one shows up without a restart.
+"""
+import glob
+import json
+import os
+import socket
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ENTRY_DIR = os.environ.get("HOMEPAGE_DIR", "/etc/homepage.d")
+PORT = int(os.environ.get("HOMEPAGE_PORT", "80"))
+STATUS_TTL = 5  # seconds a status result is reused for
+
+
+def read_entries():
+    entries = []
+    for path in sorted(glob.glob(os.path.join(ENTRY_DIR, "*.conf"))):
+        entry = {"id": os.path.basename(path)[: -len(".conf")]}
+        try:
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith("#") and "=" in line:
+                        key, value = line.split("=", 1)
+                        entry[key.strip()] = value.strip()
+        except OSError:
+            continue
+        if entry.get("name"):
+            if "check" not in entry and entry.get("port"):
+                entry["check"] = "tcp:" + entry["port"]
+            entries.append(entry)
+
+    def order(entry):
+        try:
+            return float(entry.get("order", 50))
+        except ValueError:
+            return 50.0
+
+    entries.sort(key=lambda e: (order(e), e["name"].lower()))
+    return entries
+
+
+def is_up(check):
+    """True or False, or None when there is nothing to check."""
+    kind, _, arg = (check or "").partition(":")
+    try:
+        if kind == "tcp":
+            with socket.create_connection(("127.0.0.1", int(arg)), timeout=1):
+                return True
+        if kind == "unit":
+            result = subprocess.run(["systemctl", "is-active", "--quiet", arg], timeout=3)
+            return result.returncode == 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return None
+
+
+_status_lock = threading.Lock()
+_status_cache = (0.0, {})
+
+
+def statuses():
+    global _status_cache
+    with _status_lock:
+        when, cached = _status_cache
+        if time.monotonic() - when < STATUS_TTL:
+            return cached
+        result = {e["id"]: is_up(e.get("check")) for e in read_entries()}
+        _status_cache = (time.monotonic(), result)
+        return result
+
+
+def uptime():
+    try:
+        with open("/proc/uptime") as f:
+            seconds = int(float(f.read().split()[0]))
+    except OSError:
+        return ""
+    days, rest = divmod(seconds, 86400)
+    hours, rest = divmod(rest, 3600)
+    if days:
+        return f"up {days} day{'s' if days != 1 else ''}, {hours} h"
+    return f"up {hours} h {rest // 60} min"
+
+
+PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__HOST__</title>
+<style>
+:root {
+  --bg: #f4f5f7; --card: #ffffff; --text: #1d2129; --muted: #5f6673; --border: #e1e4ea;
+  --accent: #2f6fde; --up: #1f9d55; --down: #d64545; --unknown: #9aa1ad;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14161a; --card: #1e2127; --text: #e8eaee; --muted: #9aa1ad; --border: #2c3038;
+    --accent: #6c9cf0; --up: #3cc47c; --down: #f06a6a; --unknown: #6b7280;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+main { max-width: 1040px; margin: 0 auto; padding: 32px 16px 48px; }
+header { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 24px; }
+h1 { margin: 0; font-size: 26px; font-weight: 650; letter-spacing: -0.01em; }
+.meta { color: var(--muted); font-size: 14px; }
+.grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); }
+.card { display: flex; gap: 14px; padding: 16px; background: var(--card); border: 1px solid var(--border);
+  border-radius: 12px; color: inherit; text-decoration: none; min-width: 0; }
+a.card:hover { border-color: var(--accent); }
+a.card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.icon { flex: none; width: 40px; height: 40px; border-radius: 10px; display: grid; place-items: center;
+  background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent);
+  font-weight: 700; font-size: 18px; }
+.body { min-width: 0; flex: 1; }
+.top { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+.name { font-weight: 600; overflow-wrap: anywhere; }
+.status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); flex: none; }
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--unknown); }
+.status.up .dot { background: var(--up); }
+.status.down .dot { background: var(--down); }
+.desc, .note, .where { margin-top: 2px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.where { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.empty { color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <header><h1>__HOST__</h1><span class="meta">__UPTIME__</span></header>
+  <div class="grid" id="grid"></div>
+</main>
+<script>
+const entries = __ENTRIES__;
+const grid = document.getElementById("grid");
+
+function link(e) {
+  if (e.url) return e.url;
+  if (!e.port) return null;
+  const scheme = e.scheme || "http";
+  const host = location.hostname.includes(":") ? "[" + location.hostname + "]" : location.hostname;
+  return scheme + "://" + host + ":" + e.port + (e.path || "/");
+}
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text) node.textContent = text;
+  return node;
+}
+
+for (const e of entries) {
+  const href = link(e);
+  const card = el(href ? "a" : "div", "card");
+  if (href) card.href = href;
+  card.append(el("div", "icon", e.icon || e.name.trim().charAt(0).toUpperCase()));
+  const body = el("div", "body");
+  const top = el("div", "top");
+  top.append(el("span", "name", e.name));
+  const status = el("span", "status");
+  status.id = "status-" + e.id;
+  status.append(el("span", "dot"), el("span", "label", e.check && e.check !== "none" ? "…" : ""));
+  top.append(status);
+  body.append(top);
+  if (e.description) body.append(el("div", "desc", e.description));
+  if (e.note) body.append(el("div", "note", e.note));
+  if (href) body.append(el("div", "where", href.replace(/^https?:\\/\\//, "").replace(/\\/$/, "")));
+  card.append(body);
+  grid.append(card);
+}
+if (!entries.length) grid.append(el("p", "empty", "No services have registered yet (/etc/homepage.d/)."));
+
+async function refresh() {
+  try {
+    const states = await (await fetch("status.json", {cache: "no-store"})).json();
+    for (const [id, up] of Object.entries(states)) {
+      const status = document.getElementById("status-" + id);
+      if (!status || up === null) continue;
+      status.className = "status " + (up ? "up" : "down");
+      status.querySelector(".label").textContent = up ? "Up" : "Down";
+    }
+  } catch (err) { /* keep the last state */ }
+}
+refresh();
+setInterval(refresh, 15000);
+</script>
+</body>
+</html>
+"""
+
+
+def render_page():
+    host = socket.gethostname()
+    # </ inside the JSON would end the <script> element early
+    entries = json.dumps(read_entries()).replace("</", "<\\/")
+    return (PAGE.replace("__HOST__", host.replace("&", "&amp;").replace("<", "&lt;"))
+                .replace("__UPTIME__", uptime())
+                .replace("__ENTRIES__", entries))
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "homepage"
+
+    def send(self, status, body, content_type):
+        data = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path in ("/", "/index.html"):
+            self.send(200, render_page(), "text/html; charset=utf-8")
+        elif path == "/status.json":
+            self.send(200, json.dumps(statuses()), "application/json")
+        else:
+            self.send(404, "not found\n", "text/plain; charset=utf-8")
+
+    def log_message(self, fmt, *args):  # quiet: no line per request in the journal
+        pass
+
+
+class DualStackServer(ThreadingHTTPServer):
+    """Listens on IPv6 and IPv4, so a .local name that resolves to either works."""
+    address_family = socket.AF_INET6
+    daemon_threads = True
+
+    def server_bind(self):
+        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
+
+
+if __name__ == "__main__":
+    try:
+        server = DualStackServer(("::", PORT), Handler)
+    except OSError:  # no IPv6 on this device
+        server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    server.serve_forever()

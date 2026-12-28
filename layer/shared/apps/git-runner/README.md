@@ -42,6 +42,7 @@ See `config/build_host.yaml` for a working example.
 - `/usr/local/bin/git-runner-setup`: does what GitHub's "New self-hosted runner" page describes: create `~/actions-runner`, download the tarball, check its hash, extract it, and run `config.sh --unattended --replace --url ... --token ...`. Then it deletes `~/runner.token`, since workflow jobs run as the same user and could otherwise read it. If the runner is already registered (`~/actions-runner/.runner` exists), it only makes sure the token is gone.
 - `git-runner-setup.service`: a oneshot unit that runs the script as the runner user after the network and the clock are ready. If the script fails, for example because there is no token yet, the unit retries every minute.
 - `git-runner.service`: runs `~/actions-runner/run.sh` as the runner user, after setup has succeeded, and restarts it whenever it exits. The runner exits after it updates itself.
+- `/etc/homepage.d/git-runner.conf`: a card on the [homepage](../homepage/README.md), if the image has it, linking to the repo's Actions page and showing whether `git-runner.service` is running.
 
 ## Notes
 

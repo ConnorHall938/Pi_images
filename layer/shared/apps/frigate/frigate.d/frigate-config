@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Run by the frigate layer at build time, on the build host. Prints Frigate's starting
+config.yml for Reolink cameras, following Frigate's camera-specific docs: each camera's
+main and sub streams go through go2rtc, the main stream is recorded and the sub stream
+is used for detection.
+
+    frigate-config [NAME=ADDRESS[:rtsp] ...]
+"""
+import sys
+
+LOGIN_QUERY = "user={FRIGATE_REOLINK_USER}&password={FRIGATE_REOLINK_PASSWORD}"
+LOGIN_URL = "{FRIGATE_REOLINK_USER}:{FRIGATE_REOLINK_PASSWORD}"
+
+
+def streams(address, kind):
+    if kind == "rtsp":  # older 6MP+ models
+        return (f"rtsp://{LOGIN_URL}@{address}:554/Preview_01_main",
+                f"rtsp://{LOGIN_URL}@{address}:554/Preview_01_sub")
+    flv = f"ffmpeg:http://{address}/flv?port=1935&app=bcs&stream=channel0_%s.bcs&{LOGIN_QUERY}"
+    return (flv % "main" + "#video=copy#audio=copy#audio=opus", flv % "ext")
+
+
+cameras = []
+for arg in sys.argv[1:]:
+    name, _, rest = arg.partition("=")
+    address, _, kind = rest.partition(":")
+    cameras.append((name, address, kind))
+
+out = ["""\
+# Starting configuration, written by the frigate layer for Reolink cameras. Frigate's UI
+# edits this file on the device, and the copy there is kept when the image is replaced,
+# so it is only the starting state.
+#
+# Camera logins: {FRIGATE_REOLINK_USER} and {FRIGATE_REOLINK_PASSWORD} are filled in from
+# frigate.env on the boot partition. Frigate will not start if one is not set. In an
+# http-flv address the password is part of a URL, so characters such as & # % + need
+# percent-encoding there.
+mqtt:
+  host: mosquitto
+
+detectors:
+  cpu:
+    type: cpu
+
+detect:
+  fps: 5
+
+record:
+  enabled: true
+  retain:
+    days: 7
+    mode: motion
+
+snapshots:
+  enabled: true
+"""]
+
+if cameras:
+    out.append("go2rtc:\n  streams:\n")
+    for name, address, kind in cameras:
+        main, sub = streams(address, kind)
+        out.append(f"    {name}:\n      - \"{main}\"\n    {name}_sub:\n      - \"{sub}\"\n")
+    out.append("\ncameras:\n")
+    for name, address, kind in cameras:
+        out.append(f"""\
+  {name}:
+    ffmpeg:
+      inputs:
+        - path: rtsp://127.0.0.1:8554/{name}
+          input_args: preset-rtsp-restream
+          roles:
+            - record
+        - path: rtsp://127.0.0.1:8554/{name}_sub
+          input_args: preset-rtsp-restream
+          roles:
+            - detect
+""")
+else:
+    out.append("""
+# No cameras yet (the frigate layer's cameras variable). Frigate needs one to start, so
+# this is a disabled placeholder.
+cameras:
+  placeholder:
+    enabled: false
+    ffmpeg:
+      inputs:
+        - path: rtsp://127.0.0.1:8554/placeholder
+          roles:
+            - detect
+""")
+
+sys.stdout.write("".join(out))

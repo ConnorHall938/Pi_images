@@ -1,0 +1,69 @@
+#!/bin/sh
+# Installed by the datapart layer; run early at every boot by datapart.service.
+#
+# Keeps a data partition at a fixed place on the boot disk, DATAPART_START_GIB from its
+# start. Writing an image to the disk replaces the partition table and everything up
+# to the end of the image, which ends well before that, so the data is still there
+# afterwards: only its partition table entry is gone. This puts the entry back, makes
+# a filesystem the first time (when there is none there), and mounts it.
+set -eu
+
+. "${DATAPART_CONFIG:-/etc/default/datapart}"  # DATAPART_START_GIB, _LABEL, _MOUNT
+DISK=${DATAPART_DISK:-}                       # overridable so it can be tested
+
+log() { echo "datapart: $*" >&2; }
+mkdir -p "$DATAPART_MOUNT"
+if mountpoint -q "$DATAPART_MOUNT"; then exit 0; fi
+
+if [ -z "$DISK" ]; then
+    root=$(readlink -f "$(findmnt -no SOURCE /)")
+    DISK=/dev/$(lsblk -no PKNAME "$root" | head -n 1)
+fi
+[ -b "$DISK" ] || { log "cannot work out the boot disk; $DATAPART_MOUNT stays on root"; exit 0; }
+
+sectors=$(blockdev --getsz "$DISK")  # in 512-byte sectors
+start=$((DATAPART_START_GIB * 2097152))
+if [ "$sectors" -lt $((start + 2097152)) ]; then
+    log "$DISK has less than 1 GiB past ${DATAPART_START_GIB} GiB; no data partition, $DATAPART_MOUNT stays on root"
+    exit 0
+fi
+
+# sfdisk --dump lines: "/dev/nvme0n1p2 : start= 1064960, size= 9437184, type=83"
+table=$(sfdisk --dump "$DISK" | sed -n 's/^\(\/dev\/[^ ]*\) *: *start= *\([0-9]*\), *size= *\([0-9]*\).*/\1 \2 \3/p')
+part=$(echo "$table" | awk -v s="$start" '$2 == s { print $1 }')
+
+if [ -z "$part" ]; then
+    # Anything reaching past the start means the data area is in use: leave it alone
+    if echo "$table" | awk -v s="$start" '$2 + $3 > s { bad = 1 } END { exit !bad }'; then
+        log "a partition on $DISK reaches past ${DATAPART_START_GIB} GiB; not adding a data partition"
+        exit 1
+    fi
+    count=$(echo "$table" | grep -c . || true)
+    [ "$count" -lt 4 ] || { log "$DISK already has 4 partitions"; exit 1; }
+    log "adding a partition at ${DATAPART_START_GIB} GiB on $DISK"
+    # --wipe-partitions never: the filesystem already there is the data being kept
+    echo "start=$start, type=83" | sfdisk --append --no-reread --no-tell-kernel --quiet \
+        --wipe never --wipe-partitions never "$DISK"
+    n=$((count + 1))
+    case "$DISK" in *[0-9]) part=${DISK}p$n ;; *) part=$DISK$n ;; esac
+    # udev re-reads the table of a disk nobody is using; the boot disk is in use, so the
+    # kernel has to be told about the new partition
+    udevadm settle --timeout=10 || true
+    [ -b "$part" ] || partx --add --nr "$n" "$DISK"
+    i=0
+    while [ ! -b "$part" ] && [ "$i" -lt 20 ]; do sleep 0.5; i=$((i + 1)); done
+fi
+[ -b "$part" ] || { log "$part did not appear"; exit 1; }
+
+fstype=$(blkid -p -o value -s TYPE "$part" 2>/dev/null || true)
+label=$(blkid -p -o value -s LABEL "$part" 2>/dev/null || true)
+if [ -z "$fstype" ]; then
+    log "no filesystem on $part; making one (ext4, label $DATAPART_LABEL)"
+    mkfs.ext4 -q -L "$DATAPART_LABEL" "$part"
+elif [ "$fstype" != ext4 ] || [ "$label" != "$DATAPART_LABEL" ]; then
+    log "$part holds $fstype labelled '$label', not ext4 labelled $DATAPART_LABEL; leaving it alone"
+    exit 1
+fi
+
+mount -o noatime "$part" "$DATAPART_MOUNT"
+log "mounted $part on $DATAPART_MOUNT"

@@ -13,17 +13,19 @@ image:
 
 layer:
   containers: docker
+  nvr: frigate
   growfs: growfs
 
 docker:
   user: ha
   compose: ${@SRCROOT}/resources/ha_config/compose.yaml
-  files: ${@SRCROOT}/resources/ha_config/files   # copied into ~/app/, so ./config:/config in the compose file finds files/config/
-  envfile: ha.env        # from the boot partition (see bootenv), installed as ~/app/.env: camera passwords etc
+  files: ${@SRCROOT}/resources/ha_config/files   # ~/app/'s starting state: ./config:/config finds files/config/
+  envfile: ha.env        # from the boot partition (see bootenv), installed as ~/app/.env
+  secrets: zigbee2mqtt-secret.yaml=zigbee2mqtt/secret.yaml   # the Zigbee network key
 # Secrets are not built in. ./build.py flash copies these from environment/ onto the
 # card's boot partition, and the bootenv layer moves them into place on first boot.
 bootenv:
-  files: VM8428755.psk ha.env
+  files: VM8428755.psk ha.env zigbee2mqtt-secret.yaml frigate.env
 
 # Wifi (the profile comes from the boot partition, above)
 ieee80211:
